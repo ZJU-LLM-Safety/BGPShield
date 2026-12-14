@@ -431,7 +431,6 @@ def collate_fn(batch):
 class BGPShield:
     def __init__(self,
                  time,
-                 bge=False,
                  Q = 10,
                  dimension = 128,
                  train_dir = Path("./"),
@@ -443,7 +442,6 @@ class BGPShield:
         self.device = device if torch.cuda.is_available() else 'cpu'
         merged_as_info, merged_org_info = build_as_org_snapshot(time, window=10)
         self.as_info_path = as_info_path
-        self.bge = bge
 
         self.train_dir = Path(train_dir)
         self.train_dir.mkdir(exist_ok=True, parents=True)
@@ -584,12 +582,8 @@ class BGPShield:
                 emb_neg_i = self.reducer(emb_high[neg_i.view(-1)]).view(B, Q_, -1)
                 emb_neg_j = self.reducer(emb_high[neg_j.view(-1)]).view(B, Q_, -1)
 
-                if not self.bge:
-                    pos_dist = ((emb_pos_i - emb_pos_j) ** 2).sum(dim=1).sqrt()
-                    neg_dist = ((emb_neg_i - emb_neg_j) ** 2).sum(dim=2).sqrt()
-                else:
-                    pos_dist = - np.log(emb_pos_i @ emb_pos_j.T + 1e-6)
-                    neg_dist = - torch.log(torch.bmm(emb_neg_i, emb_neg_j.permute(0,2,1)) + 1e-6)
+                pos_dist = ((emb_pos_i - emb_pos_j) ** 2).sum(dim=1).sqrt()
+                neg_dist = ((emb_neg_i - emb_neg_j) ** 2).sum(dim=2).sqrt()
 
                 loss = F.softplus(pos_dist.unsqueeze(1) - neg_dist).mean()
 

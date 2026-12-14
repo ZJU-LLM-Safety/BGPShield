@@ -1,218 +1,103 @@
 #!/usr/bin/env python3
-#-*- coding: utf-8 -*-
+"""Threshold route changes using only preceding UTC buckets."""
 
-from pathlib import Path
-# from joblib import Parallel, delayed
-from concurrent.futures import ThreadPoolExecutor
-from pandas.errors import EmptyDataError
-from utils import approx_knee_point, event_aggregate, approx_knee_point_continuous
-import json
-import pandas as pd
-import numpy as np
-import csv
 import click
-from tqdm import tqdm
+import numpy as np
+import pandas as pd
+from scipy.stats import gaussian_kde
 
-repo_dir = Path(__file__).resolve().parent.parent
+if __package__:
+    from .run import run_options, save_csv
+    from .utils import event_aggregate
+else:
+    from run import run_options, save_csv
+    from utils import event_aggregate
 
-
-def metric_threshold(df, metric_col):
-    """
-    用来计算某列数据的“异常值”阈值。
-    """
-    values = df[metric_col] 
-    trimmed = values[values <= values.quantile(0.997)]
-    mu = np.mean(trimmed)   
-    sigma = np.std(trimmed)  
-    metric_th = mu+4*sigma  
-
-    return metric_th
-
-def knee_metric_threshold(df, metric_col):
-    values = df[metric_col].values
-    th, cf = approx_knee_point(values)
-
-    return th
-
-def forwarder_threshold(df, event_key):
-    route_changes = tuple(df.groupby(event_key))    
-    forwarder_num = [len(j["forwarder"].unique()) for _, j in route_changes]    
-    forwarder_th, cdf = approx_knee_point_continuous(forwarder_num)    
+PREFIX = ["prefix1", "prefix2"]
 
 
-    return forwarder_th
+def forwarder_threshold(reference):
+    counts = reference.groupby(PREFIX).forwarder.nunique().to_numpy()
+    if counts.min() == counts.max():
+        return float(counts[0])
+    grid = np.linspace(counts.min(), counts.max(), 500)
+    cdf = np.cumsum(gaussian_kde(counts)(grid))
+    distance = np.abs(cdf / cdf[-1] - (grid - grid.min()) / np.ptp(grid))
+    return float(grid[distance.argmax()])
 
-def window(df0, df1, # df0 for reference, df1 for detection
-        metric="diff", event_key=["prefix1", "prefix2"],
-        dedup_index=["prefix1", "prefix2", "forwarder", "diff_path_1", "diff_path_2"]):
 
-    if dedup_index is not None:
-        df0 = df0.drop_duplicates(dedup_index, keep="first", inplace=False, ignore_index=True)
-
-
-    with pd.option_context("mode.use_inf_as_na", True):
-        df0 = df0.dropna(how="any")
-        # df1 = df1.dropna(how="any")
-
-    # print(f"df0: {df0}")
-    # print(f"df1: {df1}")
-    # print(f"----------------------\n")
-    
-    metric_th = metric_threshold(df0, metric)
-    # metric_th = knee_metric_threshold(df0, metric)
-    forwarder_th = forwarder_threshold(df0, event_key)
-
-    events = {}
-    for key, ev in tuple(df1.groupby(event_key)):
-        if len(ev["forwarder"].unique()) <= forwarder_th: continue  
-        
-        ev_sig = ev.sort_values(metric, ascending=False).drop_duplicates("forwarder")   
-
-        ev_anomaly = ev_sig.loc[ev_sig[metric]>metric_th]   
-        if ev_anomaly.shape[0] <= forwarder_th: continue    
-
-        events[key] = ev_anomaly    
-
-    if events:
-        _, df = event_aggregate(events)
-        n_alarms = len(df['group_id'].unique())
-    else:
-        df = None
-        n_alarms = 0
-
-    info = dict(
-        metric=metric,
-        event_key=event_key,
-        metric_th=float(metric_th),
-        forwarder_th=int(forwarder_th),
-        n_raw_events=len(events),
-        n_alarms=n_alarms,
+def window(reference, current):
+    if reference.empty or current.empty:
+        return None, None, None
+    reference = reference[np.isfinite(reference.diff_balance)].drop_duplicates(
+        PREFIX + ["forwarder", "diff_path_1", "diff_path_2"]
     )
+    if reference.empty:
+        return None, None, None
+    values = reference.diff_balance
+    trimmed = values[values <= values.quantile(0.997)]
+    threshold = trimmed.mean() + 4 * trimmed.std(ddof=0)
+    minimum = forwarder_threshold(reference)
+    significant = current[current.diff_balance > threshold].sort_values(
+        "diff_balance", ascending=False, kind="stable"
+    )
+    significant = significant.drop_duplicates(PREFIX + ["forwarder"])
+    events = {key: frame for key, frame in significant.groupby(PREFIX) if len(frame) > minimum}
+    return threshold, minimum, event_aggregate(events) if events else None
 
-    return info, df
+
+def buckets(routes, metrics, minutes):
+    groups = {}
+    for route_file in sorted(routes.glob("*.csv")):
+        path = metrics / f"{route_file.stem}.bm.csv"
+        frame = pd.read_csv(path, dtype={name: str for name in (
+            "forwarder", "path1", "path2", "diff_path_1", "diff_path_2"
+        )})
+        if frame.empty:
+            continue
+        if "metric_version" not in frame or not frame.metric_version.eq("representative_max_min_v1").all():
+            raise click.ClickException(f"Regenerate outdated scores in {path}")
+        if not (frame.aligned_count > 0).all() or frame["diff"].isna().any():
+            raise click.ClickException(f"Invalid alignment in {path}")
+        frame["diff_balance"] = frame["diff"] / frame.aligned_count
+        # Collector files may straddle a detection window boundary.
+        timestamps = pd.to_datetime(pd.to_numeric(frame.timestamp), unit="s", utc=True)
+        for start, rows in frame.groupby(timestamps.dt.floor(f"{minutes}min")):
+            groups.setdefault(start, []).append(rows)
+    if not groups:
+        return
+    for start in pd.date_range(min(groups), max(groups), freq=f"{minutes}min"):
+        frames = groups.pop(start, [])
+        yield start, pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
 
 @click.command()
-@click.option("--collector", "-c", type=str, default="all_collectors", help="the name of RouteView collector to detect anomalies")
-@click.option("--year", "-y", type=int, required=True, help="the year of the route changes monitored, e.g., 2024")
-@click.option("--month", "-m", type=int, required=True, help="the month of the route changes monitored, e.g., 8")
-@click.option("--day", "-d", type=int, default=None, help="the certain day of the route changes monitored, e.g., 1")
-@click.option("--hour", "-H", type=int, default=12)
-@click.option("--minute", "-M", type=int, default=0)
-@click.option("--model", "-M", type=int, default=0, help="id of LLM Model")
-@click.option("--dimension", "-d", type=int, default=0, help="Whether to use dimensionality reduction, 0 for NonReduce, Positive Number for dimension of reduction")
-def report_alarm(collector, year, month, day, hour, minute, model, dimension):
-    model_list = [
-        "/hub/huggingface/models/deepseek-ai/DeepSeek-R1-0528-Qwen3-8B/", 
-        "/hub/huggingface/models/Qwen/Qwen3-1.7B-Base/", 
-        "/hub/huggingface/models/BAAI/bge-m3/",
-        "/hub/huggingface/models/deepseek-ai/DeepSeek-R1-Distill-Llama-8B/"
-        ]
-    
-    model_path = model_list[int(model)]
+@run_options
+@click.option("--ref-buckets", type=click.IntRange(min=1), default=1, show_default=True)
+@click.option("--bucket-minutes", type=click.IntRange(1, 1440), default=60, show_default=True)
+def report(routes, metrics, alarms, date, model, dimension, ref_buckets, bucket_minutes):
+    from collections import deque
 
-    bge = True if model_path == "/hub/huggingface/models/BAAI/bge-m3/" else False
-    reduce = True if dimension > 0 else False
+    history = deque(maxlen=ref_buckets)
+    info = []
+    for start, frame in buckets(routes, metrics, bucket_minutes):
+        label = start.strftime("%Y%m%d%H%M")
+        if history:
+            threshold, minimum, events = window(pd.concat(history, ignore_index=True), frame)
+            filename = ""
+            if events is not None:
+                events["detect_time"] = label
+                filename = f"{label}.alarms.csv"
+                save_csv(events, alarms / filename)
+            info.append(
+                {"detect_time": label, "metric_th": threshold, "forwarder_th": minimum, "file": filename}
+            )
+        history.append(frame)
+    save_csv(
+        pd.DataFrame(info, columns=["detect_time", "metric_th", "forwarder_th", "file"]),
+        alarms / "windows.csv",
+    )
 
-    model_name = model_path.split("/")[-2]
-    print(f"Model: {model_name}")
-
-    if day is not None:
-        target_date = f"{year}{month:02d}{day:02d}{hour:02d}{minute:02d}"
-    else:
-        target_date = f"{year}{month:02d}"
-
-    collector_result_dir = repo_dir/"routing_monitor"/"detection_result"/collector
-    route_change_dir = collector_result_dir/f"route_change_{target_date}"
-    # route_change_dir = collector_result_dir/f"route_change"
-    
-    print("use llm model")
-    llm_metric_dir = collector_result_dir/model_name/f"llm_metric_{target_date}_{dimension}"
-    reported_alarm_dir = collector_result_dir/model_name/"Llm_reported_alarms"/f"{target_date}_{dimension}"
-    if not reduce:
-        llm_metric_dir = collector_result_dir/model_name/"NonReduce"/f"llm_metric_{target_date}"
-        reported_alarm_dir = collector_result_dir/model_name/"NonReduce"/"Llm_reported_alarms"/f"{target_date}"
-    
-    reported_alarm_dir.mkdir(parents=True, exist_ok=True)
-    if Path(reported_alarm_dir/f"info_{target_date}.json").exists():
-        print(f"Reported alarms for {target_date} already exist.")
-        return
-
-    def preprocessor(df):
-        if 'diff' in df.columns:
-            df["diff_balance"] = df["diff"] / (df["aligned_count"] + 1e-8)  # aligned_count
-        return df
-    
-    def load_data(year, month, preprocessor=lambda df: df):
-        target_date = f"{year}{month:02d}"
-        route_change_files = sorted(route_change_dir.glob(f"{target_date}*.csv"), key=lambda f: f.stat().st_mtime)
-        embds_metric_files = sorted(llm_metric_dir.glob(f"{target_date}*.bm.csv"), key=lambda f: f.stat().st_mtime)
-        datetimes = [i.stem.replace(".","")[:-2] for i in route_change_files]  
-
-        bulk_datetimes, bulk_indices = np.unique(datetimes, return_index=True)
-        bulk_ranges = zip(bulk_indices, bulk_indices[1:].tolist()+[len(datetimes)])
-
-        def load_one_bulk(i,j):
-            valid_dfs = []
-
-            for f in embds_metric_files[i:j]:
-                try:
-                    df = pd.read_csv(f, quotechar='"')
-                    if df.empty:
-                        continue
-                    valid_dfs.append(df)
-                except EmptyDataError:
-                    continue
-                except Exception as e:
-                    print(e)
-                    continue
-
-            if not valid_dfs:
-                return pd.DataFrame()
-            
-            return pd.concat(valid_dfs, ignore_index=True)
-
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            raw_bulks = list(executor.map(
-                        lambda x: preprocessor(load_one_bulk(*x)), bulk_ranges))
-
-        filtered = [(dt, df) for dt, df in zip(bulk_datetimes, raw_bulks) if not df.empty]
-        if filtered:
-            bulk_datetimes, bulks = zip(*filtered)
-            return list(bulk_datetimes), list(bulks)
-        else:
-            return [], []
-        # return bulk_datetimes, bulks
-
-    datetimes, bulks = load_data(year, month, preprocessor)
-    indices = np.arange(len(bulks))
-    infos = []
-    total_num = 0
-    indice = list(zip(indices[:-1], indices[1:]))
-    for i, j in tqdm(indice, desc="Detecting anomalies", total=len(indice)-1):
-        save_path = reported_alarm_dir/f"{datetimes[i]}_{datetimes[j]}.alarms.csv"
-        info = dict(d0=datetimes[i], d1=datetimes[j])
-        n = 1
-        refer_bulks = bulks[max(0, i-n):i+1]
-        refer_df = pd.concat(refer_bulks, ignore_index=True)
-        # _info, df = window(bulks[i], bulks[j], metric="diff_balance")
-        _info, df = window(refer_df, bulks[j], metric="diff_balance")
-        info.update(**_info)
-
-        if df is None:
-            info.update(save_path=None)
-        else:
-            total_num += df.shape[0]
-            
-            df["detect_time"] = datetimes[j]
-            df.to_csv(save_path, index=False, mode="w", quoting=csv.QUOTE_NONNUMERIC)
-            info.update(save_path=str(save_path))
-
-        infos.append(info)
-        
-
-    print(f"Total alarms detected: {total_num}")
-    print(f"Reported alarms for {target_date} saved to {reported_alarm_dir}")
-    json.dump(infos, open(reported_alarm_dir/f"info_{target_date}.json", "w"), indent=2)
 
 if __name__ == "__main__":
-    report_alarm()
+    report()
