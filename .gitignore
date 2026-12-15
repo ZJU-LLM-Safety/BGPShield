@@ -15,6 +15,7 @@ data/**/results
 
 **/__pycache__
 **/.DS_Store
+.ruff_cache/
 
 !figs/system.png
 
@@ -25,13 +26,9 @@ BGPShield/**/logs
 BGPShield/llMmodels/**/ases_knowledge_info_base_embd.emb
 BGPShield/llMmodels/**/*.png
 BGPShield/llMmodels/as_prompts_embs/**/*
-# !/BGPShield/models/*as-rel*/
-# !/BGPShield/models/**/llm_embs_float16/
-# !/BGPShield/models/**/llm_embs_float16/as_base_embd_*
 BGPShield/test*
 BGPShield/**/checkpoint
 BGPShield/as_info/process.py
-# BGPShield/as_info/20211101/as_brief_descriptions.pkl
 BGPShield/as_info/**/*.pkl
 !BGPShield/llMmodels/**/as_base_embd_*
 !BGPShield/test.ipynb
@@ -40,15 +37,12 @@ llmEmbedding/test*
 
 routing_monitor/detection_result
 routing_monitor/__route_cache__
-# routing_monitor/detection_result/wide/*BEAM_metric
-# routing_monitor/detection_result/wide/*reported_alarms
 
 post_processor/rpki_cache
 post_processor/rpki_snapshots
 /post_processor/html/*
 !/post_processor/html/template_routeviews.html
 post_processor/summary_output/**/*
-!post_processor/summary_output/analysis.ipynb
 post_processor/test*
 
 **/*.log 
@@ -59,3 +53,6 @@ post_processor/test*
 **/*.csv
 **/*.bz2
 **/*.pkl
+/post_processor/cache/
+
+CHANGELOG.md

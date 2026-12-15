@@ -2,7 +2,8 @@
 
 set -euo pipefail
 
-LLM="True"
+REF_BUCKETS=1
+BUCKET_MINUTES=60
 YEAR=""
 MONTH=""
 DAY=""
@@ -19,7 +20,6 @@ MODEL=0
 
 # MODEL=0: "/hub/huggingface/models/deepseek-ai/DeepSeek-R1-0528-Qwen3-8B/"
 # MODEL=1: "/hub/huggingface/models/Qwen/Qwen3-1.7B-Base/"
-# MODEL=2: "/hub/huggingface/models/BAAI/bge-m3/"
 # MODEL=3: "/hub/huggingface/models/deepseek-ai/DeepSeek-R1-Distill-Llama-8B/"
 
 
@@ -31,11 +31,11 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --month)
-      MONTH=$(printf "%02d" "$2")
+      MONTH=$(printf "%02d" "$((10#$2))")
       shift 2
       ;;
     --day)
-      DAY=$(printf "%02d" "$2")
+      DAY=$(printf "%02d" "$((10#$2))")
       shift 2
       ;;
     --hour)
@@ -44,6 +44,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --minute)
       MINUTE="$2"
+      shift 2
+      ;;
+    --ref-buckets)
+      REF_BUCKETS="$2"
+      shift 2
+      ;;
+    --bucket-minutes)
+      BUCKET_MINUTES="$2"
       shift 2
       ;;
     --range)
@@ -81,17 +89,17 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$YEAR" || -z "$MONTH" || -z "$DEVICE" ]]; then
-  echo -e "\e[31mNeed to specify --year, --month, --device：\e[0m"
-  echo -e "\e[33m./run_pipeline.sh --year 2020 --month 6 --device 0 [...]\e[0m"
+if [[ -z "$YEAR" || -z "$MONTH" || -z "$DAY" || -z "$DEVICE" ]]; then
+  echo -e "\e[31mNeed to specify --year, --month, --day, --device\e[0m"
+  echo -e "\e[33m./pipeline.sh --year 2020 --month 6 --day 1 --device 0 [...]\e[0m"
   exit 1
 fi
 
-if [[ "$MODEL" < 0 || "$MODEL" > 3 ]]; then
-  echo -e "\e[31mMODEL should be between 0 and 3\e[0m"
+if [[ ! "$MODEL" =~ ^[013]$ ]]; then
+  echo -e "\e[31mMODEL must be 0, 1 or 3\e[0m"
   echo -e "0: DeepSeek-R1-0528-Qwen3-8B"
   echo -e "1: Qwen3-1.7B-Base"
-  echo -e "2: bge-m3"
+  echo -e "3: DeepSeek-R1-Distill-Llama-8B"
   exit 1
 fi
 
@@ -102,10 +110,8 @@ if [[ -z "$SERIAL" ]]; then
   if [ "$DATE_STR" -lt "20151201" ]; then
     echo -e "\e[33m[INFO] date < 20151201, using serial 1\e[0m"
     SERIAL=1
-    BEAM_MODEL="${YM_FIRST}.as-rel.1000.10.128"
   else
     SERIAL=2
-    BEAM_MODEL="${YM_FIRST}.as-rel${SERIAL}.1000.10.128"
   fi
 fi
 
@@ -124,8 +130,8 @@ if [ "$MODEL" = "0" ]; then
     echo -e "\e[32mLLM Model: DeepSeek-R1-0528-Qwen3-8B\e[0m"
 elif [ "$MODEL" = "1" ]; then
     echo -e "\e[32mLLM Model: Qwen3-1.7B-Base\e[0m"
-elif [ "$MODEL" = "2" ]; then
-    echo -e "\e[32mLLM Model: bge-m3\e[0m"
+elif [ "$MODEL" = "3" ]; then
+    echo -e "\e[32mLLM Model: DeepSeek-R1-Distill-Llama-8B\e[0m"
 fi
 if [ "$DIM" = "0" ]; then
     echo -e "\e[32mDON'T USE Dimensionality Reduction\e[0m"
@@ -152,13 +158,14 @@ python3 BGPShield/iterative_as_embeds.py \
     --device "$DEVICE" \
     --model "$MODEL" 
 
-python3 BGPShield/train.py \
-    --time "$YM_FIRST"
-    --dimension "$DIM"
-    --model "$MODEL" 
-    --epoches "$EPOCHES"
-    --device "$DEVICE"
-
+if [[ "$DIM" != "0" ]]; then
+    python3 BGPShield/train.py \
+        --time "$YM_FIRST" \
+        --dimension "$DIM" \
+        --model "$MODEL" \
+        --epoches "$EPOCHES" \
+        --device "$PRIMARY_DEVICE"
+fi
 
 end_time=$(date +%s.%N)
 elapsed=$(echo "$end_time - $start_time" | bc)
@@ -168,6 +175,7 @@ echo -e "\e[32mStep 1: Detecting Route Change\e[0m"
 python3 routing_monitor/all_route_monitor.py \
     --data-type "$TYPE" \
     --year "$YEAR" \
+    --month "$MONTH" \
     --day "$DAY" \
     --hour "$HOUR" \
     --minute "$MINUTE" \
@@ -176,7 +184,7 @@ python3 routing_monitor/all_route_monitor.py \
 start_time=$(date +%s.%N)
 
 echo -e "\e[32mStep 2: Quantizing Path Difference\e[0m"
-python3 anomaly_detector/diff_evaluator_routeviews.py --dimension "$DIM" \
+python3 anomaly_detector/diff_evaluator_routeviews.py \
     "${PY_ARGS_COMMON[@]}" --model "$MODEL" --dimension "$DIM" --epoches "$EPOCHES"
 
 end_time=$(date +%s.%N)
@@ -185,7 +193,8 @@ echo -e "\e[34m[Time] Step 2 took ${elapsed} seconds\e[0m"
 
 echo -e "\e[32mStep 3: Detecting Anomaly\e[0m"
 python3 anomaly_detector/llm_report_anomaly_routeviews.py \
-    "${PY_ARGS_COMMON[@]}" --model "$MODEL" --dimension "$DIM"
+    "${PY_ARGS_COMMON[@]}" --model "$MODEL" --dimension "$DIM" \
+    --ref-buckets "$REF_BUCKETS" --bucket-minutes "$BUCKET_MINUTES"
 
 end_time=$(date +%s.%N)
 elapsed=$(echo "$end_time - $start_time" | bc)
@@ -205,7 +214,7 @@ start_time=$(date +%s.%N)
 
 echo -e "\e[32mStep 5: Summarizing Report\e[0m"
 python3 post_processor/summary_routeviews.py \
-    "${PY_ARGS_COMMON[@]}" --llm "$LLM" --dimension "$DIM" --model "$MODEL"
+    "${PY_ARGS_COMMON[@]}" --dimension "$DIM" --model "$MODEL"
 
 echo -e "\e[32mThe Detection For $YEAR-$MONTH-$DAY Has Finished\e[0m"
 

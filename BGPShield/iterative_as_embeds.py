@@ -11,18 +11,30 @@ import random
 import networkx as nx
 from pathlib import Path
 from tqdm import trange, tqdm
-from asrank_download import AsnQuery
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig, AutoModel
+from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
 
 import sys
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 from data.caida_as_org.fetch_data import build_as_org_snapshot 
+from anomaly_detector.run import MODEL_ID, MODEL_PATHS
 from data.caida_as_rel.fetch_data import get as prepare_edge_file
 
 primary_device = "cuda:0"
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
+def AsnQuery(asn):
+    import requests
+
+    query = """{ asn(asn: \"%d\") {
+        asn asnName rank organization { orgId orgName } country { iso name }
+        announcing { numberPrefixes numberAddresses }
+    } }""" % int(asn)
+    response = requests.post("https://api.asrank.caida.org/v2/graphql", json={"query": query}, timeout=30)
+    response.raise_for_status()
+    return response.json()["data"]["asn"]
+
 
 class ASGraphBuilder:
     def __init__(self, merged_as_info, merged_org_info, as_info_path='./'):
@@ -543,35 +555,28 @@ def build_as_full_description(asn, builder, global_metrics, asrank=False, batch_
 
     return as_info, neighbor_batches, neighbor_len
 
-from FlagEmbedding import FlagModel, BGEM3FlagModel
 
 class ASInfoProcessor:
-    def __init__(self, model_path, bge, batch_size=4, precision="float16", device=primary_device):
+    def __init__(self, model_path, batch_size=4, precision="float16", device=primary_device):
         self.tokenizer = AutoTokenizer.from_pretrained(model_path)
         self.tokenizer.pad_token = self.tokenizer.eos_token
         self.precision = precision
-        if bge:
-            self.model = BGEM3FlagModel(
-                model_path,  
-                use_fp16=True)
-        else:
-            quantization_config = BitsAndBytesConfig(
-                load_in_4bit=True,
-                bnb_4bit_compute_dtype=torch.bfloat16,
-                bnb_4bit_quant_type="nf4",
-                bnb_4bit_use_double_quant=True,
-                llm_int8_enable_fp32_cpu_offload=True,
-            )
+        quantization_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            llm_int8_enable_fp32_cpu_offload=True,
+        )
 
-            self.model = AutoModelForCausalLM.from_pretrained(
-                model_path,
-                device_map="auto",
-                low_cpu_mem_usage=True,
-                quantization_config=quantization_config,
-                pad_token_id=self.tokenizer.eos_token_id,
-                trust_remote_code=True
-            )
-            
+        self.model = AutoModelForCausalLM.from_pretrained(
+            model_path,
+            device_map="auto",
+            low_cpu_mem_usage=True,
+            quantization_config=quantization_config,
+            pad_token_id=self.tokenizer.eos_token_id,
+            trust_remote_code=True
+        )
         self.device = device
         self.batch_size = batch_size
         self.layer = -1
@@ -614,23 +619,6 @@ class ASInfoProcessor:
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
         return torch.cat(all_embeddings, dim=0)
-
-    def bertBatchEmbed(self, sentences):
-        all_embeddings = []
-        for i in range(0, len(sentences), self.batch_size):
-            batch = sentences[i:i+self.batch_size]
-            with torch.no_grad():
-                batch_emb = self.model.encode(batch,
-                                              max_length=8192,
-                                              )['dense_vecs']
-
-            all_embeddings.append(batch_emb)
-            del batch, batch_emb
-            torch.cuda.synchronize()
-            torch.cuda.empty_cache()
-        all_embeddings = [torch.tensor(embed) if not isinstance(embed, torch.Tensor) else embed for embed in all_embeddings]
-        return torch.cat(all_embeddings, dim=0)
-
 
     def generate_role_explanation(self, prompt):
         inputs = self.tokenizer(prompt, return_tensors="pt").to(self.device)
@@ -691,39 +679,10 @@ def iterative_embds_generation(asn, builder, processor, global_metrics, asrank=F
     # return final_summary, final_emb
     return final_emb
 
-def bert_iterative_embds_generation(asn, builder, processor, global_metrics, asrank=False, batch_size=50):
-    idx = builder.asn2idx.get(asn)
-    if idx is None:
-        return None, None
-
-    base_info, neighbor_batches, neighbor_len = build_as_full_description(asn, builder, global_metrics, asrank=asrank, batch_size=batch_size)
-    emb = processor.bertBatchEmbed([base_info])[0].cpu().detach()
-    if neighbor_batches is None or len(neighbor_batches)==0:
-        return base_info, emb
-    
-    final_emb = []
-    tmp = neighbor_len
-    for batch in neighbor_batches:
-        batch_neighbor_len = len(batch)
-        tmp = tmp - batch_neighbor_len
-        prompt = base_info + \
-            f"\n{batch_neighbor_len} Neighbors for AS{asn}({neighbor_len} Neighbors in all):\n" + "\n".join(batch)  +  \
-            f"\n, Based on AS{asn}'s global statistics, its direct business relationships, and the size and structure of each neighbor’s network (including their providers, peers, and customers number), infer AS{asn}'s routing role to reflect its routing behavior." + \
-            f"Following that, there will be {tmp} additional neighbors’ information for AS{asn}." 
-        summary_emb = processor.bertBatchEmbed([prompt])[0]
-        final_emb.append(summary_emb.cpu().detach())
-        del summary_emb
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-
-    final_emb = torch.stack(final_emb).mean(dim=0)
-
-    return final_emb
-
 @click.command()
 @click.option("--year", "-y", type=int, required=True, help="the year of the route changes monitored, e.g., 2024")
 @click.option("--month", "-m", type=int, required=True, help="the month of the route changes monitored, e.g., 8")
-@click.option("--model", "-M", type=int, default=0, help="id of LLM Model")
+@click.option("--model", "-M", type=MODEL_ID, default="0", help="id of LLM Model")
 @click.option("--asrank", "-r", type=bool, default=False, help="whether to use AS Rank API as global statistics (suggested for latest detection)")
 @click.option("--device", "-d", type=str, default="0", help="Comma-separated GPU ids to use, e.g., '0,2,4'")
 @click.option("--noise", "-n", type=click.Choice(['0', '5', '10', '15', '20', '25']), default='0', help="Whether to add noise to the input")
@@ -769,18 +728,8 @@ def main(year, month, asrank, model, device, noise, noise_type):
         print("AS Rank API Query Finished.")
         exit(0)
 
-    model_list = [
-        "/hub/huggingface/models/deepseek-ai/DeepSeek-R1-0528-Qwen3-8B/", 
-        "/hub/huggingface/models/Qwen/Qwen3-1.7B-Base/", 
-        "/hub/huggingface/models/BAAI/bge-m3/",
-        "/hub/huggingface/models/deepseek-ai/DeepSeek-R1-Distill-Llama-8B/"
-        ]
-    
-    model_path = model_list[int(model)]
-
-    bge = True if model_path == "/hub/huggingface/models/BAAI/bge-m3/" else False
-
-    model_name = model_path.split("/")[-2]
+    model_path = str(MODEL_PATHS[model])
+    model_name = MODEL_PATHS[model].name
     print(f"Model: {model_name}")
 
     embds_dir = Path(__file__).resolve().parent/"llMmodels/moreprompt/mean/iterative_as_info"
@@ -803,7 +752,7 @@ def main(year, month, asrank, model, device, noise, noise_type):
         print(f"Embeddings already generated for {embds_final}")
         return
 
-    processor = ASInfoProcessor(model_path, bge, batch_size=1, precision="float16", device=primary_device)
+    processor = ASInfoProcessor(model_path, batch_size=1, precision="float16", device=primary_device)
 
     final_embeddings = {}
 
@@ -825,11 +774,7 @@ def main(year, month, asrank, model, device, noise, noise_type):
         if asn in final_embeddings:
             continue
         
-        if bge:
-            neighbor_emb = bert_iterative_embds_generation(asn, builder, processor, global_metrics, asrank=asrank, batch_size=20)  
-        else:
-            neighbor_emb = iterative_embds_generation(asn, builder, processor, global_metrics, asrank=asrank, batch_size=20)
-
+        neighbor_emb = iterative_embds_generation(asn, builder, processor, global_metrics, asrank=asrank, batch_size=20)
         if neighbor_emb is None:
             raise RuntimeError(f"Failed to generate embedding for AS {asn}")
         final_embeddings[asn] = neighbor_emb

@@ -25,6 +25,7 @@ import click
 import sys
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
+from anomaly_detector.run import MODEL_ID, MODEL_PATHS
 from data.caida_as_rel.fetch_data import get as prepare_edge_file
 
 @click.command()
@@ -32,7 +33,7 @@ from data.caida_as_rel.fetch_data import get as prepare_edge_file
 @click.option("--time", "-t", type=int, required=True, help="timestamp, e.g., 20200901")
 @click.option("--Q", "Q", type=int, default=10, help="hyperparameter Q, e.g., 10")
 @click.option("--dimension", type=int, default=16, help="hyperparameter dimension size, e.g., 128")
-@click.option("--model", "-M", type=int, default=0, help="id of LLM Model")
+@click.option("--model", "-M", type=MODEL_ID, default="0", help="id of LLM Model")
 @click.option("--epoches", type=int, default=150, help="epoches to train, e.g., 1000")
 @click.option("--device", "-d", type=int, default="0", help="Comma-separated GPU ids to use, e.g., '0'")
 # @click.option("--num-workers", type=int, default=0, help="number of workers")
@@ -59,16 +60,7 @@ def main(time, model, device, **model_params):
         print(f"as_info_path: {as_info_path}")
         as_info_path.mkdir(parents=True, exist_ok=True)
     
-        model_list = [
-            "/hub/huggingface/models/deepseek-ai/DeepSeek-R1-0528-Qwen3-8B/", 
-            "/hub/huggingface/models/Qwen/Qwen3-1.7B-Base/", 
-            "/hub/huggingface/models/BAAI/bge-m3/",
-            "/hub/huggingface/models/deepseek-ai/DeepSeek-R1-Distill-Llama-8B/"
-            ]
-    
-        model_path = model_list[int(model)]
-
-        model_name = model_path.split("/")[-2]
+        model_name = MODEL_PATHS[model].name
         print(f"Model: {model_name}")
 
         embed_file = Path(__file__).resolve().parent/f"llMmodels/moreprompt/mean/iterative_as_info/{time}/{model_name}/ases_knowledge_info_base_embd.emb"

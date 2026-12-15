@@ -9,19 +9,20 @@ BGPShield consists of two core modules operating in a sequential pipeline:
 ```
 routing-anomaly-detection/
 ├── BGPShield/                   # Adaptive LLM BGP Encoder
-│   ├── iterative_as_embeds.py   # embed AS profiels
+│   ├── iterative_as_embeds.py   # Embed AS profiles
 │   ├── train.py                 # train the Adapter
 │   └── Adapter.py               # Lightweight Adapter
 ├── anomaly_detector/            # BGP Anomaly Detector
 │   ├── diff_evaluator_routeviews.py    # SAM-ED path difference
 │   ├── llm_report_anomaly_routeviews.py # Anomaly detection
+│   ├── run.py                   # Shared pipeline options and paths
 │   └── utils.py                 # Utility functions
 ├── routing_monitor/             # Route monitoring
 │   ├── all_route_monitor.py     # Collect route changes from 40+ vantage points 
-│   └── llmmonitor.py            # AS description construction
+│   └── llmmonitor.py            # Compare AS paths with the RIB baseline
 ├── post_processor/              # Result aggregation
 │   ├── alarm_postprocess_routeviews.py
-│   ├── rpki_validation_request.py
+│   ├── evidence.py
 │   └── summary_routeviews.py
 ├── data/                        # Data storage
 │   ├── bgpstream/
@@ -39,7 +40,7 @@ The `pipeline.sh` script automates the entire BGPShield workflow, from data coll
 
 ```bash
 ./pipeline.sh --year 2008 --month 2 --day 24 --hour 18 --minute 47 \
-              --device 0 --reduce True --type ribs
+              --device 0 --dim 16 --type ribs
 ```
 
 ### Complete Parameter Reference
@@ -52,10 +53,13 @@ The `pipeline.sh` script automates the entire BGPShield workflow, from data coll
     --hour HH \            # Event hour in UTC (0-23, default: 12)
     --minute MM \          # Event minute (0-59, default: 0)
     --device GPU_ID \      # GPU device ID (default: 0)
-    --reduce BOOL \        # Enable dimensionality reduction (True/False)
-    --type DATA_TYPE \     # Data source type (updates/ribs)
-    [--llm BOOL] \         # Use LLM embeddings (default: True)
-    [--bert BOOL]          # Use BGE-M3 model (default: False)
+    --dim DIMENSION \      # Adapter output dimension (default 16, 0 for raw embeddings)
+    --type DATA_TYPE \     # updates or ribs
+    --model MODEL_ID \     # Encoder model (default 0)
+    --epoches N \          # Adapter training epochs (default 150)
+    --range HOURS \        # Hours on either side of the event (default 12)
+    --bucket-minutes N \   # Detection window length (default 60)
+    --ref-buckets N        # Number of preceding windows (default 1)
 ```
 
 ### Parameter Details
@@ -65,32 +69,31 @@ The `pipeline.sh` script automates the entire BGPShield workflow, from data coll
 - **`--year`, `--month`, `--day`**: Specify the BGP anomaly event date (UTC timezone)
   - Example: `--year 2008 --month 2 --day 24` for the YouTube hijack incident
   
+#### Optional Parameters
+
 - **`--device`**: GPU device ID for computation
   - Use `nvidia-smi` to check available GPUs
   - Example: `--device 0` (uses GPU 0)
 
-- **`--reduce`**: Enable/disable Adapter in ALBE
-  - `True`: Apply Adapter to align and compress embeddings to BGP Space (dimension: 16) (recommended)
-  - `False`: Use raw LLM BGP embeddings
+- **`--dim`**: Enable/disable Adapter in ALBE
+  - `16`: Apply Adapter to align and compress embeddings to BGP Space (dimension: 16) (recommended)
+  - `0`: Use raw LLM BGP embeddings
 
 - **`--type`**: BGP data source type
   - `updates`: Use UPDATE files (for recent events, post-2015)
   - `ribs`: Use RIB snapshots (for historical events or sparse data periods)
-
-#### Optional Parameters
 
 - **`--hour`, `--minute`**: Specify exact event time
   - Default: `12:00` UTC if not specified
   - Example: `--hour 18 --minute 47` for 18:47 UTC
   - **Data collection window**: ±12 hours from specified time
 
-- **`--llm`**: Choose detection method
-  - `True` (default): Use BGPShield with LLM embeddings
-  - `False`: Use BEAM baseline for comparison
+- **`--model`** selects the encoder
+  - `0` DeepSeek-R1-0528-Qwen3-8B (default)
+  - `1` Qwen3-1.7B-Base
+  - `3` DeepSeek-R1-Distill-Llama-8B
 
-- **`--bert`**: Select LLM model (only effective when `--llm True`)
-  - `False` (default): Use DeepSeek-R1-Distill-Llama-8B
-  - `True`: Use BGE-M3 model
+- **`--bucket-minutes`** and **`--ref-buckets`** configure the detection and reference windows. By default each hour uses the preceding hour as its reference.
 
 ---
 
@@ -100,27 +103,27 @@ The `pipeline.sh` script executes the following stages sequentially:
 
 ### Stage 1: AS Embedding Generation (ALBE Module)
 - Downloads CAIDA AS relationship data
-- Constructs AS profiles
+- Constructs AS profiles from archived data. The encoder’s optional AS Rank lookup defaults to off.
 - Train ALBE with a contrastive loss 
 - Generate adaptive LLM BGP embeddings (dimension: 16)
 
 ### Stage 2: Route Change Detection (BAD Module)
 - Downloads RouteViews data (RIBs + UPDATEs)
-- Identifies route changes in ±12h window
+- Collects route changes in chronological order across the ±12h window before scoring the batch
 
 ### Stage 3: Path Difference Computation
-- Applies AR-DTW algorithm to compute semantic distances
-- Generates path difference scores
+- Applies SAM-ED to compute semantic distances and select AS_SET representatives
+- Divides the cumulative path difference by the number of aligned AS pairs (`aligned_count`)
 
 ### Stage 4: Anomaly Detection & Aggregation
-- Applies adaptive thresholding
+- Excludes scores above the 99.7th percentile of the reference data and sets the threshold to the mean plus four standard deviations
 - Aggregates anomalies into events
 - Attributes responsible ASes
 
 ### Stage 5: Report Generation
-- Validates RPKI status
+- Checks archived RPKI, IRR, AS organization and relationship records
 - Identifies anomaly properties
-- Generates HTML/JSON/CSV reports
+- Writes route-level explanations to `changes.csv` and event-level results to `summary.csv`
 ---
 
 
@@ -132,7 +135,7 @@ Historical event requiring RIB data:
 
 ```bash
 ./pipeline.sh --year 2008 --month 2 --day 24 --hour 18 --minute 47 \
-              --device 0 --reduce True --type ribs
+              --device 0 --dim 16 --type ribs
 ```
 
 **Note**: Events before 2015 should use `--type ribs` due to limited UPDATE file availability.
@@ -143,33 +146,24 @@ Recent event with abundant UPDATE data:
 
 ```bash
 ./pipeline.sh --year 2021 --month 4 --day 16 --hour 12 --minute 0 \
-              --device 1 --reduce True --type updates
+              --device 1 --dim 16 --type updates
 ```
 
-### 3. CelerBridge Hijack (August 2022) - Using BGE-M3
+### 3. CelerBridge Hijack (August 2022) - Using Qwen3-1.7B-Base
 
 Test with alternative LLM model:
 
 ```bash
 ./pipeline.sh --year 2022 --month 8 --day 17 --hour 12 --minute 0 \
-              --device 0 --reduce True --type updates --bert True
+              --device 0 --dim 16 --type updates --model 1
 ```
 
-### 4. Comparison with BEAM Baseline
-
-Run BEAM for performance comparison:
-
-```bash
-./pipeline.sh --year 2020 --month 4 --day 1 --hour 12 --minute 0 \
-              --device 0 --reduce False --type updates --llm False
-```
-
-### 5. Recent Event (2025) - Testing Generalization
+### 4. Recent Event (2025) - Testing Generalization
 
 Evaluate on unseen events after LLM training cutoff:
 
 ```bash
 ./pipeline.sh --year 2025 --month 11 --day 6 --hour 12 --minute 0 \
-              --device 0 --reduce True --type updates
+              --device 0 --dim 16 --type updates
 ```
 ---
